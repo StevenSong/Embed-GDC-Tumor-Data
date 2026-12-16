@@ -30,7 +30,18 @@ NAME="virchow-aggregate-$SLURM_JOB_ID"
 # The container is a child of dockerd, not of this job step, so scancel and the
 # time limit would otherwise leave it running.
 cleanup() { docker stop -t 30 "$NAME" >/dev/null 2>&1 || true; }
-trap cleanup EXIT TERM INT
+# With STATUS_DIR set, the job's exit code is left in $STATUS_DIR/<jobid>.exit.
+# That is how dispatch-stain-arms.py learns how a job ended, since this cluster
+# has no accounting (no sacct) to ask afterwards. Only the EXIT trap writes it,
+# so a job killed outright at its time limit leaves no file, never a false 0.
+STATUS_DIR=${STATUS_DIR:-}
+on_exit() {
+  local rc=$?
+  cleanup
+  if [[ -n "$STATUS_DIR" ]]; then echo "$rc" >"$STATUS_DIR/$SLURM_JOB_ID.exit"; fi
+}
+trap on_exit EXIT
+trap cleanup TERM INT
 
 echo "job $SLURM_JOB_ID on $(hostname), image $IMAGE"
 # The source is baked into the image; print its age so a stale build is obvious.

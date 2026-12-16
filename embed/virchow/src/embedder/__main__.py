@@ -20,6 +20,12 @@ Virchow is always `torch.compile`d, with no eager path and no flag to turn it of
 fails is fatal rather than something to shrug off. Triton needs a C compiler on
 PATH, which is why the image installs gcc.
 
+`--stain-norm macenko|reinhard` normalizes every tile's colour before it reaches
+Virchow, with a transform fitted once per slide; see `_stain`. Tissue detection
+always runs on the raw slide, so every arm embeds exactly the same tiles. Each
+arm belongs in its own --out-dir. `--no-features` keeps only the slide-level
+`mean` and the tile coordinates, dropping the ~80 MB a slide of per-tile features.
+
 Two things are written next to the embeddings for diagnosis rather than for use:
 `stats.jsonl` gets one record per slide -- the wait/GPU/h5 split of its wall
 time, the setup timings, and what the readers did -- interleaved with `kind:
@@ -40,6 +46,7 @@ from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
+import h5py
 import numpy as np
 import torch
 from torch.utils.data import DataLoader
@@ -50,6 +57,7 @@ from ._logging import StatsLog, progress_disabled, setup_logging
 from ._model import TARGET_MPP, TILE_PX, WrappedVirchow
 from ._pipeline import compile_model, embed_slide, prepare_slide
 from ._reader import NoTissueError, SlideRef, UnsupportedSlideError, find_slides
+from ._stain import METHODS, StainFitError
 from ._sysmon import SysMonitor
 
 # .dcm finds DICOM whole-slide series, one slide per series directory
@@ -153,6 +161,25 @@ def main(args):
     else:
         logger.info("found %d slides under %s", n_slides, args.slide_dir)
 
+    # Resume skips any slide with an .h5, whatever arm wrote it, so a directory
+    # from another --stain-norm would end up half one and half the other.
+    # aggregate would refuse that at the end; refusing here costs no GPU time.
+    # One file is enough, since this check keeps every file in a directory alike
+    existing = next(embed_dir.glob("*.h5"), None)
+    if existing is not None:
+        with h5py.File(existing, "r") as f:
+            # files from before stain normalization existed carry no attribute
+            found = str(f.attrs.get("stain_norm", "none"))
+        if found != args.stain_norm:
+            logger.error(
+                "%s holds --stain-norm %s embeddings (%s), not %s; use another --out-dir",
+                embed_dir,
+                found,
+                existing.name,
+                args.stain_norm,
+            )
+            return 1
+
     # resolve skips up front: the prefetch below runs one slide ahead, and it can
     # only do that against a list of slides it is actually going to embed
     todo: list[SlideRef] = []
@@ -165,7 +192,13 @@ def main(args):
     if not todo:
         logger.info("nothing to do: all %d slides already embedded", n_slides)
         return 0
-    logger.info("embedding %d/%d slides", len(todo), n_slides)
+    logger.info(
+        "embedding %d/%d slides, stain normalization: %s, tile features: %s",
+        len(todo),
+        n_slides,
+        args.stain_norm,
+        "kept" if args.features else "dropped",
+    )
 
     # NOTE: the reader pools are built first, and deliberately so -- they fork
     # their workers, which must happen before the model initialises CUDA
@@ -216,6 +249,8 @@ def main(args):
             out_path=embed_dir / f"{todo[i].name}.h5",
             tile_ds=tile_ds,
             tile_dl=tile_dl,
+            stain_norm=args.stain_norm,
+            save_features=args.features,
         )
 
     # a slide the reader refuses (not a diagnostic pyramid, or no tissue on it)
@@ -243,6 +278,8 @@ def main(args):
                 num_tile_readers=args.num_tile_readers,
                 prefetch_factor=args.prefetch_factor,
                 pools=N_READER_POOLS,
+                stain_norm=args.stain_norm,
+                features=args.features,
             )
             pending = submit(0)
             for i, (_, slide_name) in enumerate(
@@ -262,7 +299,7 @@ def main(args):
 
                 try:
                     prep = this.result()
-                except (UnsupportedSlideError, NoTissueError) as exc:
+                except (UnsupportedSlideError, NoTissueError, StainFitError) as exc:
                     logger.warning("rejected %s: %s", slide_name, exc)
                     rejected.append(slide_name)
                     stats.write(
@@ -411,6 +448,20 @@ if __name__ == "__main__":
         "--overwrite",
         action="store_true",
         help="re-embed slides that already have an .h5",
+    )
+    p.add_argument(
+        "--stain-norm",
+        choices=METHODS,
+        default="none",
+        help="normalize each tile's stain before embedding, with a transform fitted"
+        " once per slide; give each method its own --out-dir",
+    )
+    p.add_argument(
+        "--no-features",
+        dest="features",
+        action="store_false",
+        help="do not store per-tile features; keep the slide-level mean and the"
+        " tile coordinates only",
     )
     p.add_argument(
         "--sysmon-interval",
