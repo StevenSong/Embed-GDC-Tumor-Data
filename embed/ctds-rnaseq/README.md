@@ -77,7 +77,7 @@ need a rebuild.
 On the cluster, for the CPTAC NSCLC eval set:
 
 ```bash
-RNA_DIR=/opt/gpudata/cptac-primary-tumor-rna-seq \
+RNA_DIR=/opt/gpudata/cancer/cptac/primary-tumor-rna-seq \
 METADATA=metadata/cptac-nsclc-primary-tumor-rna-seq.csv \
 MANIFEST=manifests/cptac-nsclc-primary-tumor-rna-seq.txt \
 OUT_DIR=/path/to/out \
@@ -89,7 +89,7 @@ to the 338 NSCLC files (337 cases). Leave `MANIFEST` unset to embed every TSV un
 TCGA, with every file in the download listed in its metadata table, that is:
 
 ```bash
-RNA_DIR=/opt/gpudata/tcga-primary-tumor-rna-seq \
+RNA_DIR=/opt/gpudata/cancer/tcga/primary-tumor-rna-seq \
 METADATA=metadata/tcga-primary-tumor-rna-seq-metadata.csv \
 OUT_DIR=/path/to/out \
   sbatch embed/ctds-rnaseq/embed.sbatch
@@ -99,7 +99,7 @@ By hand:
 
 ```bash
 docker run --rm --gpus '"device=0"' --user "$(id -u):$(id -g)" \
-  -v /opt/gpudata/cptac-primary-tumor-rna-seq:/rna:ro \
+  -v /opt/gpudata/cancer/cptac/primary-tumor-rna-seq:/rna:ro \
   -v "$PWD/metadata:/metadata:ro" -v "$PWD/manifests:/manifests:ro" \
   -v /path/to/out:/out \
   ctds-rnaseq-embedder:latest \

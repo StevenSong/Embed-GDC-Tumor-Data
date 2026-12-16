@@ -89,7 +89,7 @@ The source is baked in (`COPY src/`), so changes under `src/` need a rebuild.
 On the cluster, one job runs all three steps:
 
 ```bash
-REPORTS_CSV=/opt/gpudata/tcga-reports/TCGA_Reports.csv \
+REPORTS_CSV=/opt/gpudata/cancer/tcga/reports/TCGA_Reports.csv \
 OUT_DIR=/path/to/out \
   sbatch embed/gemma/summarize-and-embed.sbatch
 ```
@@ -106,7 +106,7 @@ To run a single step by hand:
 ```bash
 docker run -it --rm --gpus '"device=0"' --shm-size=16g \
   -v /opt/gpudata/models:/opt/gpudata/models:ro \
-  -v /opt/gpudata/tcga-reports:/reports:ro \
+  -v /opt/gpudata/cancer/tcga/reports:/reports:ro \
   -v /path/to/out:/out \
   gemma-embedder:latest summarize \
     --input-csv /reports/TCGA_Reports.csv --output-csv /out/summarized_reports.csv

@@ -77,6 +77,26 @@ through its [`idc-index`](https://github.com/ImagingDataCommons/idc-index) clien
    (681 + 662) across 432 patients, ~618 GB. The manifest's first line records the IDC data
    release it was built against.
 
+   [cptac-non-lung-primary-tumor-slide-manifest.ipynb](./notebooks/cptac-non-lung-primary-tumor-slide-manifest.ipynb)
+   runs the same query over the other CPTAC collections and writes one manifest for all of them,
+   [cptac-non-lung-primary-tumor-slide.s5cmd](./manifests/cptac-non-lung-primary-tumor-slide.s5cmd).
+   The lung manifest stays separate. This one has 2,803 slides across 1,201 patients, ~653 GB:
+
+   | collection | slides | patients |
+   | --- | --- | --- |
+   | `cptac_brca` | 276 | 111 |
+   | `cptac_ccrcc` | 524 | 222 |
+   | `cptac_cm` | 231 | 71 |
+   | `cptac_coad` | 82 | 47 |
+   | `cptac_gbm` | 459 | 177 |
+   | `cptac_hnscc` | 111 | 110 |
+   | `cptac_ov` | 155 | 51 |
+   | `cptac_pda` | 372 | 165 |
+   | `cptac_ucec` | 593 | 247 |
+
+   `cptac_aml` and `cptac_sar` are not in it. IDC gives none of their slides a tissue type, so
+   none of them pass the primary-tumor filter.
+
 2. **Download.**
 
     ```bash
@@ -85,6 +105,9 @@ through its [`idc-index`](https://github.com/ImagingDataCommons/idc-index) clien
       --download-dir /path/to/save/data \
       --use-s5cmd-sync True
     ```
+
+    Swap in `cptac-non-lung-primary-tumor-slide.s5cmd` for the other collections. Both manifests
+    can share a `--download-dir`, because each collection gets its own top-level directory.
 
     The files come from IDC's public buckets, so no credentials are needed. The layout is
     `<collection>/<patient>/<study UID>/SM_<series UID>/*.dcm`, one directory per slide holding
