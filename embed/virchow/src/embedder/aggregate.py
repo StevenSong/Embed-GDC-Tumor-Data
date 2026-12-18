@@ -57,9 +57,23 @@ CORPUS_ATTRS = (
     "qc",
     "qc_min_tissue_mm2",
     "qc_min_occupancy",
+    "stain_norm",
+    "stain_reference",
 )
+# what files from before stain normalization existed were, implicitly
+LEGACY_DEFAULTS = {"stain_norm": "none", "stain_reference": "none"}
 # per-slide attributes carried onto each slide's dataset
 SLIDE_ATTRS = ("n_tiles", "mpp", "mpp_source")
+# the fitted stain statistics, carried over when the slide has them -- the
+# stain matrix is a site covariate in its own right
+STAIN_ATTRS = (
+    "stain_he",
+    "stain_max_c",
+    "stain_mu",
+    "stain_sigma",
+    "stain_fit_tiles",
+    "stain_fit_pixels",
+)
 
 
 def case_id(slide: str) -> str:
@@ -74,7 +88,7 @@ def read_slide(path: Path) -> tuple[np.ndarray, dict]:
         if "mean" not in f:
             raise ValueError("no `mean` dataset")
         mean = f["mean"][:]
-        attrs = dict(f.attrs)
+        attrs = {**LEGACY_DEFAULTS, **f.attrs}
     missing = [k for k in CORPUS_ATTRS + SLIDE_ATTRS if k not in attrs]
     if missing:
         raise ValueError(f"missing root attributes {', '.join(missing)}")
@@ -135,7 +149,8 @@ def aggregate(
             )
             bad += 1
             continue
-        slides.append((case, path.stem, mean, {k: attrs[k] for k in SLIDE_ATTRS}))
+        slide_attrs = {k: attrs[k] for k in SLIDE_ATTRS + STAIN_ATTRS if k in attrs}
+        slides.append((case, path.stem, mean, slide_attrs))
     if bad:
         logger.error(
             "%d/%d slides unusable; not writing %s", bad, len(paths), output_h5

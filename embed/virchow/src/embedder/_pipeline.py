@@ -23,6 +23,7 @@ from ._reader import (
     NoTissueError,
     Slide,
 )
+from ._stain import REFERENCES, StainFitError, StainTransform, fit_indices, fit_stain
 from ._thumbnail import save_masked_thumbnail
 from ._writer import FEATURE_DTYPE, SlideH5
 
@@ -53,9 +54,18 @@ def slide_metadata(prep: "PreparedSlide") -> dict[str, str | int | float | np.nd
         "qc_min_tissue_mm2": MIN_TISSUE_AREA_MM2,
         "qc_min_occupancy": MIN_TILE_OCCUPANCY,
         "precision": str(PRECISION),
+        # Unlike QC, this changes every tile's embedding, not which tiles exist.
+        # Files without it predate stain normalization and are "none"
+        "stain_norm": prep.stain_norm,
+        "stain_reference": REFERENCES[prep.stain_norm],
         # storage dtype of `features`, which is not the compute dtype; fp32
-        # files are the ones written before this attribute existed
-        "feature_dtype": np.dtype(FEATURE_DTYPE).name,
+        # files are the ones written before this attribute existed, and a file
+        # without `features` (embedded with --no-features) has neither
+        **(
+            {"feature_dtype": np.dtype(FEATURE_DTYPE).name}
+            if prep.save_features
+            else {}
+        ),
         "mpp": float(prep.mpp) if prep.mpp else float("nan"),
         # "header" for the Aperio MPP field, "PixelSpacing" for a DICOM slide,
         # otherwise the AppMag it was inferred from -- the handful of slides
@@ -69,6 +79,9 @@ def slide_metadata(prep: "PreparedSlide") -> dict[str, str | int | float | np.nd
         "torch_version": str(torch.__version__),
         # DICOM slides only: the header's PatientID, which aggregate groups by
         **({"case_id": prep.case_id} if prep.case_id else {}),
+        # the fitted source statistics -- `stain_he` / `stain_max_c` (Macenko)
+        # or `stain_mu` / `stain_sigma` (Reinhard) -- and what they were fitted on
+        **(prep.stain.attrs if prep.stain is not None else {}),
     }
 
 
@@ -147,6 +160,9 @@ class PreparedSlide:
     dimensions: tuple[int, int]
     extract_px: int
     case_id: str | None
+    stain_norm: str
+    stain: StainTransform | None  # None exactly when stain_norm is "none"
+    save_features: bool
     batches: Iterator  # live DataLoader iterator, already filling
     # what the setup cost on the prefetch thread. Scalars, like everything else
     # here -- see the class docstring on why this holds no Slide
@@ -170,6 +186,8 @@ def prepare_slide(
     out_path: Path,
     tile_ds: TileDataset,
     tile_dl: DataLoader,
+    stain_norm: str,
+    save_features: bool,
 ) -> PreparedSlide:
     """Everything a slide needs before the first forward pass.
 
@@ -189,6 +207,11 @@ def prepare_slide(
     them through the dataset's shared buffer, so by the time this returns there
     is nothing left worth keeping open: what `embed_slide` needs is geometry, and
     that is a few scalars on the returned `PreparedSlide`.
+
+    The one exception is the stain fit, which reads `FIT_TILES` base-level tiles
+    here in the parent -- ~1 s, hidden behind the previous slide like the rest
+    of setup. It is fitted on 20x tiles rather than the segmentation level for
+    the reason given in `_stain`.
     """
     t_start = time.perf_counter()
     with Slide(slide_path, tile_px=TILE_PX, target_mpp=TARGET_MPP) as slide:
@@ -210,7 +233,21 @@ def prepare_slide(
                 slide.mpp,
                 slide.mpp_source,
             )
-        save_masked_thumbnail(slide=slide, path=thumbnail_path, width=thumbnail_width)
+        # fitted before the thumbnail, which is drawn through it; a failed fit is
+        # held until the thumbnail exists, for the same reason as below
+        stain, stain_error = None, None
+        if stain_norm != "none" and n_tiles:
+            try:
+                stain = fit_stain(
+                    stain_norm, slide.read_batch(fit_indices(n_tiles).tolist())
+                )
+            except StainFitError as exc:
+                stain_error = exc
+        t_stain = time.perf_counter()
+
+        save_masked_thumbnail(
+            slide=slide, path=thumbnail_path, width=thumbnail_width, stain=stain
+        )
         t_thumb = time.perf_counter()
 
         # fail the slide rather than write an empty .h5 with a NaN mean. After
@@ -223,6 +260,11 @@ def prepare_slide(
                 f" {MIN_TILE_OCCUPANCY:.0%} tissue);"
                 f" see {thumbnail_path.name}"
             )
+        if stain_error is not None:
+            raise StainFitError(
+                f"{slide.name}: {stain_norm} fit failed: {stain_error};"
+                f" see {thumbnail_path.name}"
+            ) from stain_error
 
         # update the base dataset so that worker instances work on the target slide
         tile_ds.set_next_slide_tiles(slide_path=slide_path, masked_coords=masked_coords)
@@ -238,6 +280,9 @@ def prepare_slide(
             dimensions=slide.dimensions,
             extract_px=slide.extract_px,
             case_id=slide.case_id,
+            stain_norm=stain_norm,
+            stain=stain,
+            save_features=save_features,
             # last, so nothing above can fail with readers already in flight
             batches=iter(tile_dl),
         )
@@ -247,7 +292,8 @@ def prepare_slide(
         prep.timings = {
             "open_s": round(t_open - t_start, 3),
             "otsu_s": round(t_otsu - t_open, 3),
-            "thumbnail_s": round(t_thumb - t_otsu, 3),
+            "stain_s": round(t_stain - t_otsu, 3),
+            "thumbnail_s": round(t_thumb - t_stain, 3),
             "loader_iter_s": round(time.perf_counter() - t_thumb, 3),
             "prep_s": round(time.perf_counter() - t_start, 3),
         }
@@ -279,6 +325,8 @@ def embed_slide(
     n_batches = 0
     name, out_path = prep.name, prep.out_path
     n_tiles = prep.n_tiles
+    # the slide's stain transform, moved to the GPU once rather than per batch
+    stain = prep.stain.torch_params(device) if prep.stain is not None else None
 
     # write to a temp file so a crashed run never leaves a plausible-looking .h5
     tmp_path = out_path.with_name(f".{out_path.name}.tmp")
@@ -288,6 +336,7 @@ def embed_slide(
                 path=tmp_path,
                 gzip_level=0,
                 embed_dim=EMBED_DIM,
+                save_features=prep.save_features,
             ) as h5,
             tqdm(
                 total=n_tiles,
@@ -329,7 +378,7 @@ def embed_slide(
                 with torch.inference_mode():
                     # fp16 autocast is what the Virchow model card prescribes
                     with torch.autocast(device_type=device.type, dtype=PRECISION):
-                        emb_batch = model(x)
+                        emb_batch = model(x, stain=stain)
                     # Virchow returns fp32 even under autocast (final op is a mixed-precision LayerNorm)
                     # .cpu() is the sync point, so this timing is honest
                     emb_batch = emb_batch[:n].float().cpu().numpy()

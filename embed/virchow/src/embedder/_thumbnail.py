@@ -4,6 +4,7 @@ import cv2
 import numpy as np
 
 from ._reader import Slide
+from ._stain import StainTransform
 
 # RGB the rejected regions are pulled towards, and how far
 TINT = (20.0, 26.0, 56.0)
@@ -15,6 +16,7 @@ def save_masked_thumbnail(
     slide: Slide,
     path: Path,
     width: int,
+    stain: StainTransform | None = None,
 ):
     """Slide thumbnail with everything that was *not* embedded dimmed out.
 
@@ -22,11 +24,18 @@ def save_masked_thumbnail(
     shows every reason a region is missing from the .h5: the Otsu rejection, the
     area floor, the occupancy threshold, the per-tile glass gate, and the partial
     tiles dropped at the right/bottom edge.
+
+    With `stain`, the thumbnail is drawn through the slide's stain transform, so
+    it shows the colours the model was fed and a bad fit is visible at a glance.
+    The transform is per pixel, so applying it at thumbnail scale is exact even
+    though it was fitted on 20x tiles.
     """
     # thumbnail() refuses to upsample, and a slide narrower than `width` is not
     # worth failing a run over
     width = min(width, slide.dimensions[0])
     rgb = slide.thumbnail(width=width).astype(np.float32)
+    if stain is not None:
+        rgb = stain.apply_numpy(rgb)
     height = rgb.shape[0]
 
     n_cols, n_rows = slide.grid_shape

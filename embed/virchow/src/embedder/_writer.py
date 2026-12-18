@@ -15,23 +15,38 @@ FEATURE_DTYPE = np.float16
 
 
 class SlideH5:
-    """Streaming writer: embeddings are appended per batch, never held in full."""
+    """Streaming writer: embeddings are appended per batch, never held in full.
 
-    def __init__(self, *, path: Path, gzip_level: int, embed_dim):  # enforce kwargs
+    With `save_features=False` the per-tile `features` dataset is not written at
+    all -- the coordinates and the slide-level `mean` still are, and `mean` is
+    accumulated exactly as before. That is ~10 KB a slide instead of ~80 MB, for
+    runs that only want the slide-level vector.
+    """
+
+    def __init__(
+        self,
+        *,  # enforce kwargs
+        path: Path,
+        gzip_level: int,
+        embed_dim,
+        save_features: bool = True,
+    ):
         compression = (
             {"compression": "gzip", "compression_opts": gzip_level}
             if gzip_level
             else {}
         )
         self.f = h5py.File(path, "w")
-        self.features = self.f.create_dataset(
-            "features",
-            shape=(0, embed_dim),
-            maxshape=(None, embed_dim),
-            chunks=(H5_CHUNK_ROWS, embed_dim),
-            dtype=FEATURE_DTYPE,
-            **compression,
-        )
+        self.features = None
+        if save_features:
+            self.features = self.f.create_dataset(
+                "features",
+                shape=(0, embed_dim),
+                maxshape=(None, embed_dim),
+                chunks=(H5_CHUNK_ROWS, embed_dim),
+                dtype=FEATURE_DTYPE,
+                **compression,
+            )
         self.grid = self._coords("grid")
         self.loc = self._coords("loc")
         self.n = 0
@@ -62,6 +77,8 @@ class SlideH5:
             (self.grid, grid),
             (self.loc, loc),
         ):
+            if ds is None:  # features not being stored
+                continue
             ds.resize(self.n + n, axis=0)
             ds[self.n : self.n + n] = data
         self.n += n

@@ -99,6 +99,52 @@ single-level pyramids of ~210k × 270k px, so the streaming path above would dec
 segments serially per slide — hours each — and they exceed the reader's tile cap regardless. Two
 files out of 11,684 do not justify the machinery to handle them.
 
+### Stain normalization
+
+`--stain-norm macenko` or `--stain-norm reinhard` normalizes each tile's colour before it reaches
+Virchow; the default, `none`, is the pipeline as it always was. Both methods are reimplemented in
+`src/embedder/_stain.py` from their papers, Macenko et al. 2009 and Reinhard et al. 2001, and
+normalize towards fixed published references that come from neither TCGA nor CPTAC:
+
+* **Macenko**: the stain matrix `HERef` and concentration scale `maxCRef` from Mitko Veta's
+  `normalizeStaining.m` (MIT), which torchstain also uses as its defaults.
+* **Reinhard**: HistomicsTK's default `reference_mu_lab` / `reference_std_lab` (Apache-2.0). These
+  are in HistomicsTK's own lαβ convention (natural log over raw 0–255 RGB), which the
+  implementation follows so the numbers mean what they should.
+
+The image either reference was fitted to is undocumented. No published CPTAC-derived reference
+exists.
+
+**The transform is fitted once per slide and applied to every tile.** Fitting per tile is noisy,
+since a tile of mostly stroma or mostly nuclei has only one stain. It would also erase colour
+variation within a slide, when the variation worth removing is the slide-wide shift. The fit reads
+64 tiles spread evenly over the slide's kept tiles. It uses the 20x tiles themselves rather than
+the 64x tissue-detection level: at 64x, averaging flattens exactly the statistics both methods
+scale by, measured at 30–45% lower on most slides. Only pixels that are not transparent in any
+channel (Macenko's `OD >= 0.15` rule) go into either fit. A slide with too few such pixels is
+rejected, like a slide with no tissue. The fit runs on the slide-prefetch thread, and replaying the
+last TCGA run's timings puts its cost at under 1% more GPU idle time.
+
+Both transforms are applied on the GPU in float32, before Virchow's ImageNet normalization. Tissue
+detection always runs on the raw slide, so **every arm embeds exactly the same tiles** and a
+slide's vectors can be compared directly across arms. Thumbnails are drawn through the slide's
+transform, so they show what the model saw.
+
+The usual failure modes of both methods apply, and they are visible in the thumbnails:
+
+* Black ink, pigment and dark debris inflate Macenko's 99th-percentile concentration, which washes
+  the whole slide out, and Reinhard's standard deviation.
+* Macenko can mistake a second hematoxylin direction for eosin on slides with almost no eosin.
+* Reinhard tints the glass on very faint slides.
+
+Every slide's fitted statistics are saved, so such slides can be found afterwards.
+
+Give each arm its own `--out-dir`. The embedder refuses a directory that already holds another
+arm's files, since resuming would otherwise leave it half one and half the other.
+
+`--no-features` drops the per-tile `features` dataset (~80 MB a slide on TCGA) and keeps the
+coordinates and the slide-level `mean`, which is computed exactly as before.
+
 ## Build
 
 Virchow is gated, so the build needs a Hugging Face account with access to
@@ -178,8 +224,44 @@ SLIDE_DIR=/path/to/slides OUT_DIR=/path/to/out SHARDS=4 embed/virchow/run-corpus
 The aggregate job only runs if every shard exits 0. A shard that fails a slide or hits the time
 limit cancels it (`--kill-on-invalid-dep=yes`) rather than leaving it pending; fix the cause and run
 the script again. The embed jobs skip slides already embedded, so a rerun only redoes what is
-missing, and the aggregate job always rebuilds `hist.h5` from scratch. `IMAGE` and `SHM_SIZE` in
-the environment pass through to the jobs.
+missing, and the aggregate job always rebuilds `hist.h5` from scratch. `IMAGE`, `SHM_SIZE`,
+`STAIN_NORM`, `FEATURES` (`0` for `--no-features`) and `THUMBNAIL_WIDTH` in the environment pass
+through to the jobs, so a stain-normalized, slide-level-only run is:
+
+```bash
+STAIN_NORM=macenko FEATURES=0 THUMBNAIL_WIDTH=1024 \
+SLIDE_DIR=/path/to/slides OUT_DIR=/path/to/out/virchow-macenko SHARDS=4 embed/virchow/run-corpus.sh
+```
+
+#### Yielding to other users: `dispatch-stain-arms.py`
+
+`run-corpus.sh` submits every shard at once, which holds a place in line for each of them. On a
+cluster where every job has priority 1, `--nice` does nothing and jobs run in submission order. So
+a corpus submitted up front would make everyone who submits later wait behind all of it. It would
+starve any job needing more GPUs than are free until the whole corpus is done.
+
+`dispatch-stain-arms.py` runs the stain-normalization arms (CPTAC none/macenko/reinhard, then TCGA
+macenko/reinhard) without that. Run it in tmux on the GPU node:
+
+```bash
+tmux new -s stain-arms
+python embed/virchow/dispatch-stain-arms.py
+```
+
+It keeps the shards itself and submits one only when nobody else has a job waiting that could run
+on the node, fewer than `--max-gpus` (4, the whole node) of its own are running, and a GPU is free right now. All of
+that must hold for two checks in a row (`--settle-checks`), so when someone's job ends, the next job
+in their dependency chain gets the freed GPU rather than a shard. If one
+of its jobs is still pending when someone else's job arrives, it cancels its own and puts the shard
+back. So nobody waits behind it in the queue, and the most anyone waits for one of its GPUs is the
+rest of one ~1 h shard. Your own other jobs count as someone else's.
+
+Without `sacct`, a job's outcome comes from the exit code `embed-corpus.sbatch` /
+`aggregate.sbatch` write to `$STATUS_DIR/<jobid>.exit`. Failed or killed shards are retried (resume
+skips what is done), and each arm is aggregated once all its shards succeed. Progress lives in
+`~/virchow-dispatch/stain-arms/state.json`, with job logs beside it. Ctrl-C stops submitting and
+leaves running jobs alone, and rerunning resumes. See the script's docstring for the details and
+`--help` for the knobs.
 
 `TORCHINDUCTOR_CACHE_DIR` on a persistent volume is worth setting: it amortises the ~60 s
 compilation across runs. Without it, every run pays it again.
@@ -198,6 +280,8 @@ compilation across runs. Without it, every run pays it again.
 | `--shards`           | 1                      | split the slide list across this many processes |
 | `--shard`            | 0                      | which shard this process takes, 0-based  |
 | `--overwrite`        | off                    | re-embed slides that already have an `.h5` |
+| `--stain-norm`       | `none`                 | `macenko` or `reinhard`, fitted per slide; see [Stain normalization](#stain-normalization) |
+| `--no-features`      | off                    | don't store per-tile `features`; keep `mean`, `grid`, `loc` |
 
 The defaults are a set, not independent knobs. More readers cost shared memory linearly and stop
 helping once the GPU is saturated — and past a point they have nothing to do, since a typical slide
@@ -212,7 +296,7 @@ embedding of the tile at `grid[i]` / `loc[i]`, plus a slide-level summary:
 
 | dataset    | shape       | dtype     | notes                                        |
 | ---------- | ----------- | --------- | -------------------------------------------- |
-| `features` | `(N, 2560)` | `float16` | uncompressed                                 |
+| `features` | `(N, 2560)` | `float16` | uncompressed; absent with `--no-features`    |
 | `grid`     | `(N, 2)`    | `int32`   | `(col, row)` in the full tile grid           |
 | `loc`      | `(N, 2)`    | `int32`   | base-level `(x, y)` of the tile's top-left   |
 | `mean`     | `(2560,)`   | `float32` | column average of `features`, the slide embedding |
@@ -237,8 +321,12 @@ than assume row-major.
 
 Root attributes record how the file was produced: `slide`, `slide_path`, `encoder`,
 `encoder_source`, `embed_dim`, `n_tiles`, `tile_px`, `tile_um`, `qc`, `qc_min_tissue_mm2`,
-`qc_min_occupancy`, `precision`, `feature_dtype`, `mpp`, `mpp_source`, `slide_dimensions`,
-`grid_shape`, `thumbnail`, `created_utc`, `torch_version`. DICOM slides add `case_id` (the
+`qc_min_occupancy`, `precision`, `stain_norm`, `stain_reference`, `feature_dtype` (only when
+`features` is stored), `mpp`, `mpp_source`, `slide_dimensions`, `grid_shape`, `thumbnail`,
+`created_utc`, `torch_version`. A normalized slide adds what its transform was fitted from:
+`stain_he` (3×2, hematoxylin and eosin OD vectors) and `stain_max_c` for Macenko, or `stain_mu`
+and `stain_sigma` (lαβ) for Reinhard, plus `stain_fit_tiles` and `stain_fit_pixels`. Files without
+`stain_norm` predate it and are `none`. DICOM slides add `case_id` (the
 header's `PatientID`); `slide` is the `ContainerIdentifier` and `slide_path` the series directory.
 Everything else about a CPTAC slide is in the metadata table the download manifest was built with.
 
@@ -271,12 +359,13 @@ A case with several slides keeps them all, and averaging across a case is left t
 notebooks take an unweighted mean). The vector is copied from `mean` rather than recomputed from
 `features`, which is both ~10 KB a slide instead of the whole corpus and more exact, since `mean`
 was accumulated before the fp16 cast. Each slide dataset carries `n_tiles`, `mpp` and
-`mpp_source`. The root carries the corpus-wide config — `encoder`, `encoder_source`, `embed_dim`,
-`precision`, `tile_px`, `tile_um`, `qc`, `qc_min_tissue_mm2`, `qc_min_occupancy` — plus
+`mpp_source`, plus the fitted `stain_*` statistics on a normalized run. The root carries the
+corpus-wide config — `encoder`, `encoder_source`, `embed_dim`, `precision`, `tile_px`, `tile_um`,
+`qc`, `qc_min_tissue_mm2`, `qc_min_occupancy`, `stain_norm`, `stain_reference` — plus
 `aggregation`, `emb_dir`, `n_slides`, `n_cases` and `created_utc`.
 
 Every `.h5` in `--emb-dir` goes in; there is no cohort filtering. The input is checked as a whole
 first, and any bad file fails the run without writing anything: no `mean`, a non-finite `mean`, no
 case to file it under (no `case_id`, and a name that is not a TCGA barcode), or a corpus-wide
-attribute that differs from the other files (a stale `qc` from an older run, say). The file is written to `.hist.h5.tmp` and renamed into place,
+attribute that differs from the other files (a stale `qc` from an older run, or two stain arms in one directory). The file is written to `.hist.h5.tmp` and renamed into place,
 and an existing `hist.h5` is kept unless `--overwrite` is passed.
